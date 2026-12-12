@@ -146,6 +146,8 @@ standings:
   end_time: 结束时间
   elapsed: 当前时间
   remaining: 剩余时间
+  realtime_replay: 实时回放
+  pause_replay: 暂停回放
 
   place: Place
   organization: Organization

@@ -146,6 +146,8 @@ standings:
   end_time: End
   elapsed: Elapsed
   remaining: Remaining
+  realtime_replay: Real-time replay
+  pause_replay: Pause replay
 
   place: Place
   organization: Organization

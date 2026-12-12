@@ -1,27 +1,19 @@
 <script setup lang="ts">
-import type { Rank, RankOptions } from "@xcpcio/core";
-import { createDayJS, getTimeDiff } from "@xcpcio/core";
+import { getTimeDiff } from "@xcpcio/core";
 import { ContestState } from "@xcpcio/types";
 
 const props = defineProps<{
   width: number;
   state: ContestState;
-  needScroll?: boolean;
-  rank?: Rank;
-  rankOptions?: RankOptions;
+  duration?: number;
+  seekLimit?: number;
   elapsedTime?: string;
 }>();
-const emit = defineEmits(["update:rank-options"]);
 
-const rankOptions = computed({
-  get() {
-    return props!.rankOptions;
-  },
-  set(value) {
-    // eslint-disable-next-line vue/custom-event-name-casing
-    emit("update:rank-options", value);
-  },
-});
+const emit = defineEmits<{
+  seekStart: [];
+  seek: [width: number];
+}>();
 
 const barClass = computed(() => {
   switch (props.state) {
@@ -39,172 +31,92 @@ const barClass = computed(() => {
   return "";
 });
 
-const pauseUpdate = ref(false);
-const isDragging = ref(false);
-const dragWidth = ref(0);
-const barWidth = ref(props.width);
-const barWidthPX = ref(0);
-const progressRatio = useQueryForProgressRatio();
+const scroll = ref<HTMLElement>();
+const bar = ref<HTMLElement>();
+const dragWidth = ref<number>();
+const cursorWidth = computed(() => dragWidth.value ?? props.width);
+const tooltipTime = computed(() => {
+  if (dragWidth.value === undefined) {
+    return props.elapsedTime;
+  }
+  return getTimeDiff(Math.floor((props.duration ?? 0) * dragWidth.value / 100));
+});
+const cursorLeft = computed(() => `calc(${cursorWidth.value}% - ${cursorWidth.value / 10}px)`);
 
-const scroll = ref<HTMLElement>(null as unknown as HTMLElement);
-const mask = ref<HTMLElement>(null as unknown as HTMLElement);
-const bar = ref<HTMLElement>(null as unknown as HTMLElement);
-const tooltip = ref<HTMLElement>(null as unknown as HTMLElement);
+let removeDragListeners: (() => void) | undefined;
 
 function startDrag(event: MouseEvent) {
-  isDragging.value = true;
-  const leftVal = event.clientX - bar.value.offsetLeft;
+  const track = scroll.value;
+  const handle = bar.value;
+  if (event.button !== 0 || !track || !handle || props.seekLimit === undefined) {
+    return;
+  }
+
+  event.preventDefault();
+  removeDragListeners?.();
+  emit("seekStart");
+  const grabOffset = event.clientX - handle.getBoundingClientRect().left;
 
   const updateProgress = (event: MouseEvent) => {
-    if (!isDragging.value) {
+    const bounds = track.getBoundingClientRect();
+    const travelWidth = bounds.width - handle.offsetWidth;
+    if (travelWidth <= 0 || props.seekLimit === undefined) {
       return;
     }
 
-    pauseUpdate.value = true;
-
-    let barLeft = event.clientX - leftVal;
-    barLeft = Math.max(barLeft, 0);
-    barLeft = Math.min(barLeft, scroll.value.offsetWidth - bar.value.offsetWidth);
-
-    const maskWidth
-      = scroll.value.offsetWidth * Number.parseInt(mask.value.style?.width) * 0.01;
-
-    // When dragging beyond the current time bar,
-    // then automatic updating resumes
-    if (barLeft >= maskWidth) {
-      barLeft = maskWidth;
-      pauseUpdate.value = false;
-    }
-
-    let width = 0;
-    if (barLeft > 0) {
-      width = Math.round((barLeft + bar.value.offsetWidth) / (scroll.value.offsetWidth) * 10000);
-    }
-
-    if (width > 10000) {
-      width = 10000;
-    }
-
-    if (width === 10000) {
-      pauseUpdate.value = false;
-    }
-
-    window.getSelection()?.removeAllRanges();
-
-    dragWidth.value = width;
-
-    barWidthPX.value = barLeft;
-    barWidth.value = width * 0.01;
+    const width = 100 * (event.clientX - bounds.left - grabOffset) / travelWidth;
+    dragWidth.value = Math.max(0, Math.min(props.seekLimit, width));
   };
 
-  const stopDrag = () => {
-    document.removeEventListener("mouseup", stopDrag);
-    document.removeEventListener("mousemove", updateProgress);
-
-    isDragging.value = false;
-
-    if (pauseUpdate.value === true) {
-      progressRatio.value = dragWidth.value;
-      rankOptions.value?.setWidth(dragWidth.value, props.rank!.contest);
-    } else {
-      // eslint-disable-next-line ts/ban-ts-comment
-      // @ts-expect-error
-      progressRatio.value = undefined;
-      rankOptions.value?.disableFilterSubmissionByTimestamp();
+  function stopDrag() {
+    removeDragListeners?.();
+    const width = dragWidth.value;
+    dragWidth.value = undefined;
+    if (width !== undefined) {
+      emit("seek", width);
     }
-  };
+  }
 
   document.addEventListener("mousemove", updateProgress);
   document.addEventListener("mouseup", stopDrag);
+  window.addEventListener("blur", stopDrag);
+  removeDragListeners = () => {
+    document.removeEventListener("mousemove", updateProgress);
+    document.removeEventListener("mouseup", stopDrag);
+    window.removeEventListener("blur", stopDrag);
+    removeDragListeners = undefined;
+  };
 }
 
-function getTimeScroll() {
-  const startTime = props.rank!.contest.getStartTime();
-  const endTime = props.rank!.contest.getEndTime();
-
-  const gap = endTime.unix() - startTime.unix();
-  const target = Math.floor(gap * barWidth.value * 0.01);
-
-  const now = createDayJS();
-  const limit = Math.max(0, Math.min(now.unix(), endTime.unix()) - startTime.unix());
-
-  return getTimeDiff(Math.min(target, limit));
-}
-
-function elapsedTime() {
-  if (pauseUpdate.value === true) {
-    return getTimeScroll();
-  }
-
-  return props.elapsedTime;
-}
-
-function barWidthInStyle() {
-  if (pauseUpdate.value === true) {
-    return `${Math.max(0, barWidthPX.value)}px`;
-  }
-
-  return `max(calc(0%), min(calc(${props.width}%), calc(100% - 10px)))`;
-}
-
-onMounted(() => {
-  if (props.needScroll === true) {
-    scroll.value.onmouseenter = () => {
-      tooltip.value.classList.add("in");
-    };
-
-    scroll.value.onmouseleave = () => {
-      tooltip.value.classList.remove("in");
-    };
-  }
-
-  if (progressRatio.value !== -1) {
-    pauseUpdate.value = true;
-    dragWidth.value = Math.max(0, Math.min(10000, progressRatio.value));
-
-    barWidth.value = dragWidth.value * 0.01;
-    barWidthPX.value = barWidth.value * 0.01 * scroll.value.offsetWidth - bar.value.offsetWidth;
-
-    rankOptions.value?.setWidth(progressRatio.value, props.rank!.contest);
-  } else {
-    rankOptions.value?.disableFilterSubmissionByTimestamp();
-  }
-});
-
-onUnmounted(() => {});
+onUnmounted(() => removeDragListeners?.());
 </script>
 
 <template>
   <div
     ref="scroll"
-    class="am-progress am-progress-striped am-active"
+    class="am-progress am-progress-striped am-active group relative"
     w-full
-    :style="{
-      position: 'relative',
-    }"
   >
     <div
-      ref="mask"
       class="am-progress-bar"
       :class="[barClass]"
       :style="{
-        width: `${props.width}%`,
+        width: `${cursorWidth}%`,
       }"
     >
-      <template v-if="props.needScroll">
+      <template v-if="props.seekLimit !== undefined">
         <div
-          ref="tooltip"
-          class="tooltip tooltip-top"
+          class="tooltip tooltip-top pointer-events-none"
           :style="{
             marginLeft: '-32px',
             bottom: '22px',
-            left: barWidthInStyle(),
+            left: cursorLeft,
           }"
         >
           <div
             class="tooltip-inner"
           >
-            {{ elapsedTime() }}
+            {{ tooltipTime }}
           </div>
         </div>
 
@@ -213,7 +125,7 @@ onUnmounted(() => {});
           class="am-progress-bar am-progress-cursor am-progress-scroll-size z-99"
           :class="[barClass]"
           :style="{
-            left: barWidthInStyle(),
+            left: cursorLeft,
           }"
           @mousedown="startDrag"
         />
@@ -224,6 +136,11 @@ onUnmounted(() => {});
 
 <style scoped lang="less">
 @import "./Progress.less";
+
+.group:hover .tooltip {
+  display: block;
+  opacity: 1;
+}
 
 .am-progress-scroll-size {
   width: 10px;

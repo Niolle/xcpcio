@@ -1,0 +1,79 @@
+name: Publish board to GitHub Pages
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: read
+
+concurrency:
+  group: board-pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    if: github.repository == 'Niolle/xcpcio'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: pnpm/action-setup@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24.x
+          cache: pnpm
+
+      - uses: actions/configure-pages@v5
+        id: pages
+
+      - name: Build the board
+        env:
+          BOARD_BASE_URL: ${{ steps.pages.outputs.base_path }}/
+          BOARD_CDN_HOST: ${{ steps.pages.outputs.base_path }}
+          BOARD_DATA_HOST: ${{ steps.pages.outputs.base_path }}/data/
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm build:libs
+          pnpm build:board
+          bash packages/apps/board/scripts/inject_vars_all.sh
+
+      - name: Check out the public contest archive
+        uses: actions/checkout@v7
+        with:
+          repository: xcpcio/board-data
+          path: contest-archive
+          persist-credentials: false
+
+      - name: Include the contest archive and direct contest links
+        run: |
+          (cd contest-archive && python3 -m python.gen_contest_list)
+          board_dist="$PWD/packages/apps/board/dist"
+          cp -a contest-archive/data "$board_dist/data"
+          cp contest-archive/LICENSE "$board_dist/data/LICENSE"
+          cp LICENSE "$board_dist/LICENSE"
+          cp "$board_dist/index.html" "$board_dist/404.html"
+          cd contest-archive/data
+          find . -name config.json -print0 | while IFS= read -r -d '' config; do
+            contest_path="$(dirname "$config")"
+            install -D "$board_dist/index.html" "$board_dist/$contest_path/index.html"
+          done
+
+      - uses: actions/upload-pages-artifact@v4
+        with:
+          path: packages/apps/board/dist
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - uses: actions/deploy-pages@v4
+        id: deployment
