@@ -52,6 +52,8 @@ jobs:
           (cd contest-archive && python3 -m python.gen_contest_list)
           board_dist="$PWD/packages/apps/board/dist"
           cp -a contest-archive/data "$board_dist/data"
+          cp contest-archive/LICENSE "$board_dist/data/LICENSE"
+          cp LICENSE "$board_dist/LICENSE"
           cp "$board_dist/index.html" "$board_dist/404.html"
           cd contest-archive/data
           find . -name config.json -print0 | while IFS= read -r -d '' config; do
