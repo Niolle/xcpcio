@@ -100,10 +100,12 @@ function onChangeCurrentGroup(nextGroup: string) {
 })();
 
 const replayStartTime = useQueryForReplayStartTime();
+const progressRatio = useQueryForProgressRatio();
+const playback = ref<{ startedAt: number; timestamp: number }>();
 
 const isReBuildRank = ref(false);
 function reBuildRank(options = { force: false }) {
-  if (enableAutoScroll.value && options.force === false) {
+  if (enableAutoScroll.value && !playback.value && !rank.value.options?.enableFilterSubmissionsByTimestamp && !options.force) {
     return;
   }
 
@@ -151,12 +153,14 @@ watch(data, async () => {
   teamsData.value = createTeams(data.value?.teams as ITeams);
   submissionsData.value = createSubmissions(data.value?.submissions as ISubmissions, contestData.value);
 
-  if (rankOptions.value.enableFilterSubmissionsByTimestamp) {
+  if (firstLoaded.value && rankOptions.value.enableFilterSubmissionsByTimestamp) {
     return;
+  }
+  if (!firstLoaded.value && Number.isFinite(progressRatio.value) && progressRatio.value >= 0) {
+    rankOptions.value.setWidth(Math.min(10000, progressRatio.value), contestData.value);
   }
 
   reBuildRank();
-
   firstLoaded.value = true;
 }, { immediate: true });
 
@@ -176,6 +180,10 @@ function dynamicReBuildRank() {
 }
 
 watch(rankOptions.value, () => {
+  if (!firstLoaded.value) {
+    return;
+  }
+
   if (!rank.value.options.isNeedReBuildRank(rankOptions.value)) {
     rank.value.options = cloneDeep(rankOptions.value);
     return;
@@ -329,27 +337,44 @@ const endTime = computed(() => {
   return `${t("standings.end_time")}${t("common.colon")}${time}`;
 });
 
-const elapsedTime = computed(() => {
-  const time = rank.value.contest.getContestElapsedTime(now.value);
-  return `${t("standings.elapsed")}${t("common.colon")}${time}`;
+const contestDuration = computed(() => rank.value.contest.totalDurationTimestamp);
+function getAvailableTime(at: number) {
+  const start = rank.value.contest.getStartTime().valueOf();
+  return Math.max(0, Math.min(contestDuration.value, Math.floor((at - start) / 1000)));
+}
+
+const availableTime = computed(() => getAvailableTime(now.value.getTime()));
+const canReplay = computed(() => availableTime.value > 0);
+const seekLimit = computed(() => canReplay.value ? availableTime.value * 100 / contestDuration.value : 0);
+const timelineTime = computed(() => rankOptions.value.enableFilterSubmissionsByTimestamp
+  ? Math.min(rankOptions.value.timestamp, availableTime.value)
+  : availableTime.value);
+const timelineWidth = computed(() => contestDuration.value > 0
+  ? timelineTime.value * 100 / contestDuration.value
+  : 0);
+const timelineNow = computed(() => {
+  if (!rankOptions.value.enableFilterSubmissionsByTimestamp) {
+    return now.value;
+  }
+  return rank.value.contest.getStartTime().add(timelineTime.value, "s").toDate();
 });
 
+const displayedElapsed = computed(() => rank.value.contest.getContestElapsedTime(timelineNow.value));
+const elapsedTime = computed(() => `${t("standings.elapsed")}${t("common.colon")}${displayedElapsed.value}`);
 const remainingTime = computed(() => {
-  const time = rank.value.contest.getContestRemainingTime(now.value);
+  const time = rank.value.contest.getContestRemainingTime(timelineNow.value);
   return `${t("standings.remaining")}${t("common.colon")}${time}`;
 });
 
 const contestState = computed(() => {
-  if (rank.value.options.enableFilterSubmissionsByTimestamp) {
+  if (!playback.value && rankOptions.value.enableFilterSubmissionsByTimestamp) {
     return ContestState.PAUSED;
   }
 
-  return rank.value.contest.getContestState(now.value);
+  return rank.value.contest.getContestState(timelineNow.value);
 });
 
-const pausedTime = computed(() => {
-  return getTimeDiff(rank.value.options.timestamp);
-});
+const pausedTime = computed(() => getTimeDiff(timelineTime.value));
 
 const showPendingPage = computed(() => {
   if (rank.value.contest.options.disablePendingPage) {
@@ -358,11 +383,77 @@ const showPendingPage = computed(() => {
   if (contestState.value === ContestState.PENDING) {
     return true;
   }
-  if (contestState.value === ContestState.PAUSED && rank.value.options.timestamp <= 0) {
-    return true;
-  }
-  return false;
+  return contestState.value === ContestState.PAUSED && timelineTime.value <= 0;
 });
+
+function clearTimelineSelection() {
+  progressRatio.value = -1;
+  rankOptions.value.disableFilterSubmissionByTimestamp();
+}
+
+function seekTimeline(width: number) {
+  if (width >= seekLimit.value) {
+    clearTimelineSelection();
+    return;
+  }
+  progressRatio.value = width * 100;
+  rankOptions.value.setWidth(progressRatio.value, rank.value.contest);
+}
+
+function setPlaybackPosition(timestamp: number) {
+  // Use the middle of this second so converting the ratio back rounds down to
+  // the same second, including after reloading a shared pause position.
+  const ratio = (timestamp + 0.5) * 10000 / contestDuration.value;
+  rankOptions.value.setWidth(ratio, rank.value.contest);
+}
+
+function updatePlayback() {
+  const current = playback.value;
+  if (!current) {
+    return;
+  }
+  const elapsed = Math.floor((performance.now() - current.startedAt) / 1000);
+  const timestamp = current.timestamp + elapsed;
+  if (timestamp >= getAvailableTime(Date.now())) {
+    playback.value = undefined;
+    clearTimelineSelection();
+  } else if (timestamp !== rankOptions.value.timestamp) {
+    setPlaybackPosition(timestamp);
+  }
+}
+
+const playbackTimer = useIntervalFn(updatePlayback, 250, { immediate: false });
+watch(playback, (current) => {
+  if (current) {
+    playbackTimer.resume();
+  } else {
+    playbackTimer.pause();
+  }
+});
+
+function pausePlayback() {
+  if (!playback.value) {
+    return;
+  }
+  updatePlayback();
+  if (playback.value) {
+    playback.value = undefined;
+    progressRatio.value = rankOptions.value.width;
+  }
+}
+
+function togglePlayback() {
+  if (playback.value) {
+    pausePlayback();
+    return;
+  }
+  if (!canReplay.value) {
+    return;
+  }
+  const timestamp = timelineTime.value < availableTime.value ? timelineTime.value : 0;
+  playback.value = { startedAt: performance.now(), timestamp };
+  setPlaybackPosition(timestamp);
+}
 
 onKeyStroke("S", (_e) => {
   if (isAnyModalOpen()) {
@@ -607,12 +698,13 @@ onMounted(() => {
 
           <div class="mt-2">
             <Progress
-              v-model:rank-options="rankOptions"
-              :width="rank.contest.getContestProgressRatio(now)"
-              :state="rank.contest.getContestState(now)"
-              :need-scroll="true"
-              :rank="rank"
-              :elapsed-time="rank.contest.getContestElapsedTime(now)"
+              :width="timelineWidth"
+              :state="rankOptions.enableFilterSubmissionsByTimestamp ? ContestState.FINISHED : contestState"
+              :duration="contestDuration"
+              :seek-limit="seekLimit"
+              :elapsed-time="displayedElapsed"
+              @seek-start="pausePlayback"
+              @seek="seekTimeline"
             />
           </div>
 
@@ -620,7 +712,16 @@ onMounted(() => {
             <div class="float-left">
               {{ elapsedTime }}
             </div>
-            <div class="flex-1" />
+            <div class="flex flex-1 justify-center">
+              <button
+                v-if="canReplay"
+                type="button"
+                class="rounded px-2 py-0.5 text-sm text-white bg-[#0876ad] hover:bg-[#09608a]"
+                @click="togglePlayback"
+              >
+                {{ t(playback ? "standings.pause_replay" : "standings.realtime_replay") }}
+              </button>
+            </div>
             <div class="float-right">
               {{ remainingTime }}
             </div>
